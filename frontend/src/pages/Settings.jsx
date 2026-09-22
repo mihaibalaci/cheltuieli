@@ -55,6 +55,7 @@ export default function Settings() {
   const [importingConfig, setImportingConfig] = useState(false);
   const [showRestoreConfirm, setShowRestoreConfirm] = useState(false);
   const [restoreFile, setRestoreFile] = useState(null);
+  const [redetecting, setRedetecting] = useState(false);
   const dbFileRef = useRef(null);
   const configFileRef = useRef(null);
 
@@ -97,6 +98,21 @@ export default function Settings() {
 
   function set(key, value) {
     setSettings(s => ({ ...s, [key]: value }));
+  }
+
+  // Transfer flags are stored per transaction, so changing the matching window
+  // only affects historical data once detection is re-run.
+  async function handleRedetectTransfers() {
+    setRedetecting(true);
+    try {
+      await api.updateSettings(settings);
+      const result = await api.redetectTransfers();
+      showToast(`${result.flagged} transfers flagged (${result.pairs} matched pairs) across ${result.scanned} transactions`);
+    } catch (e) {
+      showToast(e.message, 'error');
+    } finally {
+      setRedetecting(false);
+    }
   }
 
   async function handleBackup() {
@@ -298,6 +314,35 @@ export default function Settings() {
             When enabled, any transaction moving money between your own accounts is excluded from spending and income totals.
             Only payments to external parties count as expenses. This prevents transfers (e.g. to savings) from inflating your spending numbers.
           </p>
+          <div style={{ marginTop: 12, marginLeft: 26 }}>
+            <label style={labelStyle}>Transfer matching window</label>
+            <p style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 8 }}>
+              Transfers are detected two ways: your own account number appearing in the transaction text, and a
+              debit on one account matching a credit on another for the same amount. This sets how many days apart
+              the two legs may be, since a transfer can take a day or two to land.
+            </p>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <select style={{ ...inputStyle, width: 160 }} value={settings.transfer_match_days ?? '3'}
+                onChange={e => set('transfer_match_days', e.target.value)}>
+                {[0, 1, 2, 3, 5, 7].map(d => (
+                  <option key={d} value={d}>{d === 0 ? 'Same day only' : `${d} day${d === 1 ? '' : 's'}`}</option>
+                ))}
+              </select>
+              <button
+                style={{ ...btnPrimary, background: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border)' }}
+                onClick={handleRedetectTransfers}
+                disabled={redetecting}
+                title="Saves settings, then recomputes transfer flags for all transactions"
+              >
+                <RefreshCw size={13} style={redetecting ? { animation: 'spin 1s linear infinite' } : {}} />
+                {redetecting ? 'Detecting…' : 'Save & re-detect'}
+              </button>
+            </div>
+            <p style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 8 }}>
+              Run this after adding an account or editing an IBAN — historical transactions were flagged against
+              the account list as it existed when they were imported.
+            </p>
+          </div>
         </div>
         <div style={{ marginBottom: 18 }}>
           <label style={{ ...labelStyle, display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer' }}>
@@ -317,24 +362,27 @@ export default function Settings() {
 
       {/* Account Roles */}
       <Section
-        title="Account Roles"
-        subtitle="Configure which account is your main spending account and how salary income is identified."
+        title="Salary & Account Roles"
+        subtitle="Configure how salary income is identified. Spending is always measured across every account."
       >
         <div style={{ marginBottom: 18 }}>
-          <label style={labelStyle}>Spending Account</label>
+          <label style={labelStyle}>Salary Account</label>
           <p style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 8 }}>
-            Only debits from this account count toward Total Spent. Inter-account transfers are always excluded.
+            The account your salary is paid into. Salary keywords are only matched against credits landing here,
+            which avoids counting a similarly-named payment on another account as income.
+            This setting does <strong>not</strong> limit spending — every external debit counts, from any account.
           </p>
           <select style={inputStyle} value={settings.spending_account_id || ''}
             onChange={e => set('spending_account_id', e.target.value)}>
-            <option value="">Not set (all accounts)</option>
+            <option value="">Not set (match salary on any account)</option>
             {accounts.map(a => <option key={a.id} value={a.id}>{a.name} — {a.iban}</option>)}
           </select>
         </div>
         <div style={{ marginBottom: 18 }}>
           <label style={labelStyle}>Salary Keywords</label>
           <p style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 8 }}>
-            Credits into the spending account from counterparties matching these keywords count as Income. Comma-separated. All other credits (rent, transfers, refunds) are excluded from income totals.
+            Credits from counterparties matching these keywords count as Income. Comma-separated.
+            Everything else — rent, transfers, refunds, interest — stays out of income totals.
           </p>
           <input style={inputStyle} value={settings.salary_keywords || ''}
             onChange={e => set('salary_keywords', e.target.value)}

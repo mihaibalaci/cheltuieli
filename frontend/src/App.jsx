@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { LayoutDashboard, List, Tag, Upload, Zap, TrendingDown, LogOut, Users as UsersIcon, BarChart2, Settings as SettingsIcon } from 'lucide-react';
+import { LayoutDashboard, List, Tag, Upload, Zap, TrendingDown, LogOut, Users as UsersIcon, BarChart2, Settings as SettingsIcon, Store, Landmark } from 'lucide-react';
 import { api } from './utils/api';
 import Dashboard from './pages/Dashboard';
 import Transactions from './pages/Transactions';
@@ -8,6 +8,8 @@ import Import from './pages/Import';
 import Rules from './pages/Rules';
 import UsersPage from './pages/Users';
 import Reporting from './pages/Reporting';
+import Spending from './pages/Spending';
+import MonthEnd from './pages/MonthEnd';
 import Settings from './pages/Settings';
 import Login from './pages/Login';
 import ResetPassword from './pages/ResetPassword';
@@ -16,6 +18,8 @@ import { Loader } from './components/UI';
 const NAV = [
   { id: 'dashboard', label: 'Overview', icon: LayoutDashboard },
   { id: 'transactions', label: 'Transactions', icon: List },
+  { id: 'spending', label: 'Spending', icon: Store },
+  { id: 'monthend', label: 'Month-End', icon: Landmark },
   { id: 'categories', label: 'Categories', icon: Tag },
   { id: 'reporting', label: 'Reporting', icon: BarChart2 },
   { id: 'import', label: 'Import', icon: Upload },
@@ -120,6 +124,8 @@ export default function App() {
   const pages = {
     dashboard: <Dashboard onNavigate={navigate} period={navFilter?.period} />,
     transactions: <Transactions categories={categories} onRefresh={loadCategories} initialFilters={navFilter} />,
+    spending: <Spending />,
+    monthend: <MonthEnd />,
     categories: <Categories categories={categories} onRefresh={loadCategories} />,
     reporting: <Reporting />,
     import: <Import categories={categories} onRefresh={loadCategories} />,

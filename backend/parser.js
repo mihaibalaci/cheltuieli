@@ -47,7 +47,7 @@ function parseCSV(content) {
     const cols = line.split('\t').map(c => c.trim().replace(/^"|"$/g, ''));
     if (cols.length < 7) continue;
 
-    const [account, currency, dateRaw, , , , amountRaw, ...descParts] = cols;
+    const [account, currency, dateRaw, balanceBeforeRaw, balanceAfterRaw, , amountRaw, ...descParts] = cols;
     const description = descParts.join(' ').trim();
 
     // Skip header rows
@@ -66,6 +66,8 @@ function parseCSV(content) {
       counterparty: extractCounterparty(description),
       account_number: account,
       currency: currency || 'EUR',
+      balance_before: parseBalance(balanceBeforeRaw),
+      balance_after: parseBalance(balanceAfterRaw),
     });
   }
 
@@ -101,6 +103,11 @@ function parseExcel(buffer) {
     account: findCol(headers, ['account', 'rekeningnummer', 'iban']),
     currency: findCol(headers, ['currency', 'valuta']),
     type: findCol(headers, ['af/bij', 'debet/credit', 'type']),
+    // ABN AMRO exports carry the running account balance either side of each
+    // transaction. These are the authoritative bank balances — far more reliable
+    // than summing credits/debits, which only works with complete history.
+    balanceBefore: findCol(headers, ['startsaldo', 'beginsaldo', 'saldo voor', 'balance before']),
+    balanceAfter: findCol(headers, ['endsaldo', 'eindsaldo', 'saldo na', 'balance after']),
   };
 
   for (let i = headerRow + 1; i < rows.length; i++) {
@@ -130,6 +137,8 @@ function parseExcel(buffer) {
       counterparty: counterparty || extractCounterparty(description),
       account_number: account,
       currency,
+      balance_before: colMap.balanceBefore >= 0 ? parseBalance(row[colMap.balanceBefore]) : null,
+      balance_after: colMap.balanceAfter >= 0 ? parseBalance(row[colMap.balanceAfter]) : null,
     });
   }
 
@@ -146,9 +155,26 @@ function parseMT940(content) {
   for (const block of stmtBlocks) {
     const lines = block.split('\n');
     let currentTx = null;
+    // Statement-level context: account number (:25:) and the opening balance
+    // (:60F:/:60M:), which lets us reconstruct the running balance per transaction.
+    let accountNumber = '';
+    let running = null;
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
+
+      // Account identification :25:ABNANL2A/865474001
+      if (line.startsWith(':25:')) {
+        const raw = line.slice(4).trim();
+        accountNumber = (raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw).trim();
+      }
+
+      // Opening balance :60F:C240301EUR1000,00 (D = overdrawn, so negative)
+      const balMatch = line.match(/^:60[FM]:([CD])\d{6}[A-Z]{3}([\d.,]+)/);
+      if (balMatch) {
+        const value = parseBalance(balMatch[2]);
+        if (value != null) running = balMatch[1] === 'D' ? -value : value;
+      }
 
       // Transaction line :61:
       const txMatch = line.match(/^:61:(\d{6})(\d{4})?(C|D|RC|RD)(\d+,\d+)N(.{3})(.+)?$/);
@@ -159,15 +185,27 @@ function parseMT940(content) {
         const month = dateStr.substring(2, 4);
         const day = dateStr.substring(4, 6);
         const amount = parseFloat(amtStr.replace(',', '.'));
+        const isDebit = (cd === 'D' || cd === 'RD');
+
+        // Advance the running balance so each transaction carries before/after
+        let balanceBefore = null;
+        let balanceAfter = null;
+        if (running != null) {
+          balanceBefore = round2(running);
+          running = running + (isDebit ? -amount : amount);
+          balanceAfter = round2(running);
+        }
 
         currentTx = {
           date: `${year}-${month}-${day}`,
           amount,
-          transaction_type: (cd === 'D' || cd === 'RD') ? 'debit' : 'credit',
+          transaction_type: isDebit ? 'debit' : 'credit',
           description: ref || '',
           counterparty: '',
-          account_number: '',
+          account_number: accountNumber,
           currency: 'EUR',
+          balance_before: balanceBefore,
+          balance_after: balanceAfter,
         };
       }
 
@@ -239,6 +277,22 @@ function parseAmount(str) {
     return parseFloat(s.replace(',', '.'));
   }
   return parseFloat(s.replace(/[^\d.-]/g, ''));
+}
+
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+
+/**
+ * Parse a running-balance cell. Unlike parseAmount this returns null rather than
+ * NaN for missing/blank values, so callers can distinguish "no balance in this
+ * export" from a genuine zero balance.
+ */
+function parseBalance(val) {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'number') return isFinite(val) ? round2(val) : null;
+  const n = parseAmount(String(val));
+  return isNaN(n) ? null : round2(n);
 }
 
 function cleanDescription(desc) {

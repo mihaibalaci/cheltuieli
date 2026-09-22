@@ -12,6 +12,7 @@ const nodemailer = require('nodemailer');
 const Database = require('better-sqlite3');
 const db = require('./db');
 const { parseABNAMROFile } = require('./parser');
+const { buildOwnAccountNeedles, detectIsTransferByText, redetectTransfers } = require('./transfers');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -68,6 +69,18 @@ if (userCount === 0) {
   const hash = bcrypt.hashSync('admin', 10);
   db.prepare('INSERT INTO users (username, password_hash) VALUES (?, ?)').run('admin', hash);
   console.log('\n⚠️  Default user created: admin / admin — please change this password!\n');
+}
+
+// Recompute transfer flags at boot so existing databases pick up pair matching
+// without waiting for the next import. Cheap no-op on an empty database.
+try {
+  const txCount = db.prepare('SELECT COUNT(*) as c FROM transactions').get().c;
+  if (txCount > 0) {
+    const result = redetectTransfers(db, { matchDays: getAccountRoles().transferMatchDays });
+    console.log(`🔁 Transfer detection: ${result.flagged} flagged (${result.pairs} matched pairs) of ${result.scanned} scanned`);
+  }
+} catch (e) {
+  console.error('Transfer detection at boot failed:', e.message);
 }
 
 // ===================== AUTH =====================
@@ -295,7 +308,7 @@ function fxCaseExpr(amountCol = 't.amount') {
 
 // Helper: read account role settings (spending_account_id, income_account_id, salary_keywords)
 function getAccountRoles() {
-  const rows = db.prepare("SELECT key, value FROM settings WHERE key IN ('spending_account_id','salary_keywords','exclude_transfers','include_rent_income','rent_keywords')").all();
+  const rows = db.prepare("SELECT key, value FROM settings WHERE key IN ('spending_account_id','salary_keywords','exclude_transfers','include_rent_income','rent_keywords','transfer_match_days')").all();
   const m = {};
   rows.forEach(r => m[r.key] = r.value);
   return {
@@ -304,6 +317,7 @@ function getAccountRoles() {
     excludeTransfers: m.exclude_transfers !== '0', // default true
     includeRentIncome: m.include_rent_income === '1', // default false
     rentKeywords: (m.rent_keywords || 'Huur,Rent').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+    transferMatchDays: m.transfer_match_days ? parseInt(m.transfer_match_days) : 3,
   };
 }
 
@@ -317,15 +331,7 @@ function notTransferExpr() {
   return 't.is_transfer = 0';
 }
 
-// Helper: detect if a parsed transaction is an inter-account transfer based on IBAN presence.
-// Used during import to set the is_transfer flag.
-function detectIsTransfer(tx, ownIbans) {
-  const text = `${tx.description || ''} ${tx.counterparty || ''}`;
-  for (const iban of ownIbans) {
-    if (iban && text.includes(iban)) return 1;
-  }
-  return 0;
-}
+
 
 // Build SQL expression for "is this transaction income?" based on account roles
 // Income = salary credits (by keyword) into spending/current account.
@@ -371,14 +377,17 @@ function incomeExpr(fx) {
 }
 
 // Build SQL expression for "is this transaction spending?"
-// Spending = debits from spending account, excluding inter-account transfers (when enabled)
+//
+// Spending is money that actually LEAVES the household: any debit to an external
+// party, from any account, excluding inter-account transfers.
+//
+// This deliberately ignores spending_account_id. Restricting spend to a single
+// account hides real outflow — a vendor paid from savings, or a subscription
+// charged to a secondary account, is money gone just the same. spending_account_id
+// now only scopes salary detection (see incomeExpr).
 function spentExpr(fx) {
-  const { spendingId } = getAccountRoles();
   const noTransfer = notTransferExpr();
-  if (!spendingId) {
-    return `CASE WHEN t.transaction_type='debit' AND (${noTransfer}) THEN ${fx} ELSE 0 END`;
-  }
-  return `CASE WHEN t.transaction_type='debit' AND t.account_id = ${spendingId} AND (${noTransfer}) THEN ${fx} ELSE 0 END`;
+  return `CASE WHEN t.transaction_type='debit' AND (${noTransfer}) THEN ${fx} ELSE 0 END`;
 }
 
 // ===================== ACCOUNTS =====================
@@ -613,12 +622,11 @@ app.post('/api/import', upload.single('file'), (req, res) => {
 
     // Build account number → account_id lookup (normalize: strip spaces)
     const accountMap = {};
-    const ownIbans = [];
     db.prepare('SELECT id, iban FROM accounts').all().forEach(a => {
       const normalized = a.iban.replace(/\s+/g, '');
       accountMap[normalized] = a.id;
-      ownIbans.push(normalized);
     });
+    const ownNeedles = buildOwnAccountNeedles(db);
     
     // Auto-categorize function
     function autoCategory(tx) {
@@ -629,14 +637,30 @@ app.post('/api/import', upload.single('file'), (req, res) => {
       return null;
     }
 
-    // Check for duplicates (same date + amount + description)
-    const existsStmt = db.prepare(`
-      SELECT id FROM transactions WHERE date = ? AND amount = ? AND description = ? LIMIT 1
+    // Duplicate detection, counted as a multiset rather than a boolean.
+    //
+    // Bank statements legitimately contain repeated identical lines — three €500
+    // transfers on the same day to the same account are three real movements, and
+    // a plain "does a match exist?" check would silently discard two of them,
+    // making month-end reconciliation impossible.
+    //
+    // So: count how many matching rows already exist, and skip only that many
+    // occurrences from the incoming file. Re-importing the same statement still
+    // skips everything; importing a statement that overlaps partially inserts
+    // exactly the rows that are genuinely new.
+    const countExistingStmt = db.prepare(`
+      SELECT COUNT(*) as c FROM transactions
+      WHERE date = ? AND amount = ? AND description = ? AND account_number = ? AND transaction_type = ?
     `);
+    const existingCounts = new Map();
+    const seenInFile = new Map();
+    const dedupKey = (tx, acctNum) => [
+      tx.date, tx.amount, tx.description || '', acctNum, tx.transaction_type || 'debit',
+    ].join('\u0000');
 
     const insertStmt = db.prepare(`
-      INSERT INTO transactions (date, amount, description, counterparty, category_id, account_number, account_id, currency, transaction_type, source, import_batch, is_transfer)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?)
+      INSERT INTO transactions (date, amount, description, counterparty, category_id, account_number, account_id, currency, transaction_type, source, import_batch, is_transfer, balance_before, balance_after)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, ?, ?)
     `);
 
     let inserted = 0;
@@ -648,22 +672,38 @@ app.post('/api/import', upload.single('file'), (req, res) => {
 
     const doImport = db.transaction(() => {
       for (const tx of transactions) {
-        const exists = existsStmt.get(tx.date, tx.amount, tx.description || '');
-        if (exists) { skipped++; continue; }
-        
-        const normalizedIban = (tx.account_number || '').replace(/\s+/g, '');
+        const acctNum = tx.account_number || '';
+        const key = dedupKey(tx, acctNum);
+
+        if (!existingCounts.has(key)) {
+          existingCounts.set(key, countExistingStmt.get(
+            tx.date, tx.amount, tx.description || '', acctNum, tx.transaction_type || 'debit'
+          ).c);
+        }
+        const alreadyHandled = seenInFile.get(key) || 0;
+        seenInFile.set(key, alreadyHandled + 1);
+        if (alreadyHandled < existingCounts.get(key)) { skipped++; continue; }
+
+        const normalizedIban = acctNum.replace(/\s+/g, '');
         const accountId = overrideAccountId || accountMap[normalizedIban] || null;
-        const isTransfer = detectIsTransfer(tx, ownIbans);
+        const isTransfer = detectIsTransferByText(tx, ownNeedles, accountId);
         insertStmt.run(
           tx.date, tx.amount, tx.description || '', tx.counterparty || '',
           autoCategory(tx), tx.account_number || '', accountId, tx.currency || 'EUR',
-          tx.transaction_type || 'debit', batchId, isTransfer
+          tx.transaction_type || 'debit', batchId, isTransfer,
+          tx.balance_before ?? null, tx.balance_after ?? null
         );
         inserted++;
       }
     });
 
     doImport();
+
+    // Re-run transfer detection across all accounts. Pair matching needs both legs
+    // present, and the matching leg often arrives in a different file than the one
+    // just imported, so this has to look at the whole dataset rather than this batch.
+    const { transferMatchDays } = getAccountRoles();
+    const transferResult = redetectTransfers(db, { matchDays: transferMatchDays });
 
     // Record batch
     db.prepare(`
@@ -683,6 +723,8 @@ app.post('/api/import', upload.single('file'), (req, res) => {
       inserted, 
       skipped, 
       total: transactions.length,
+      transfers: transferResult.flagged,
+      withBalances: transactions.filter(t => t.balance_after != null).length,
       message: `Imported ${inserted} transactions (${skipped} duplicates skipped)`
     });
 
@@ -694,6 +736,20 @@ app.post('/api/import', upload.single('file'), (req, res) => {
 
 app.get('/api/import/batches', (req, res) => {
   res.json(db.prepare('SELECT * FROM import_batches ORDER BY imported_at DESC').all());
+});
+
+// Recompute inter-account transfer flags on demand.
+// Needed after adding or re-IBANing an account, since historical rows were
+// flagged against the account list as it existed at import time.
+app.post('/api/transactions/redetect-transfers', (req, res) => {
+  const { transferMatchDays } = getAccountRoles();
+  const matchDays = req.body?.match_days != null ? parseInt(req.body.match_days) : transferMatchDays;
+  try {
+    const result = redetectTransfers(db, { matchDays });
+    res.json(result);
+  } catch (e) {
+    res.status(500).json({ error: 'Transfer detection failed: ' + e.message });
+  }
 });
 
 // ===================== AUTO RULES =====================
@@ -934,17 +990,19 @@ app.get('/api/reports/available-periods', (req, res) => {
 app.get('/api/stats/top-merchants', (req, res) => {
   const { month, year, limit = 10 } = req.query;
   const fx = fxCaseExpr();
-  const { spendingId } = getAccountRoles();
   let dateFilter = '', params = [];
   if (month && year) {
     dateFilter = "AND strftime('%Y-%m', t.date) = ?";
     params = [`${year}-${String(month).padStart(2, '0')}`];
   }
-  const accountFilter = spendingId ? `AND t.account_id = ${spendingId}` : '';
+  // Merchants are external parties across all accounts, so this mirrors spentExpr:
+  // no single-account restriction, and inter-account transfers are excluded rather
+  // than showing up as a "merchant" named after your own account.
+  const noTransfer = notTransferExpr();
   const merchants = db.prepare(`
     SELECT t.counterparty, SUM(${fx}) as total, COUNT(*) as count
     FROM transactions t
-    WHERE t.transaction_type='debit' AND t.counterparty != '' ${accountFilter} ${dateFilter}
+    WHERE t.transaction_type='debit' AND t.counterparty != '' AND (${noTransfer}) ${dateFilter}
     GROUP BY t.counterparty
     ORDER BY total DESC
     LIMIT ?
@@ -1039,6 +1097,351 @@ app.get('/api/reports/balance-history', (req, res) => {
     months: sliced,
     accounts: accountIds.map(a => ({ id: a.id, name: a.name, color: a.color, key: `acc_${a.id}` })),
     data,
+  });
+});
+
+// Helper: resolve month/year query params into an inclusive ISO date range.
+// Returns nulls when no period is given, meaning "all time".
+function resolvePeriod({ month, year }) {
+  if (month && year) {
+    const y = parseInt(year);
+    const m = parseInt(month);
+    const start = `${y}-${String(m).padStart(2, '0')}-01`;
+    const end = new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
+    return { start, end, label: `${y}-${String(m).padStart(2, '0')}` };
+  }
+  if (year) {
+    const y = parseInt(year);
+    return { start: `${y}-01-01`, end: `${y}-12-31`, label: String(y) };
+  }
+  return { start: null, end: null, label: 'all' };
+}
+
+// ===================== SPEND DETAIL =====================
+
+// Detailed breakdown of external spending: who got the money, under which
+// category, from which account. Transfers between own accounts are excluded, so
+// every euro here genuinely left the household.
+app.get('/api/reports/spend-detail', (req, res) => {
+  const { month, year } = req.query;
+  const limit = Math.min(parseInt(req.query.limit || 100), 500);
+  const fx = fxCaseExpr();
+  const noTransfer = notTransferExpr();
+  const { start, end, label } = resolvePeriod({ month, year });
+
+  const where = [`t.transaction_type = 'debit'`, `(${noTransfer})`];
+  const params = [];
+  if (start) { where.push('t.date >= ? AND t.date <= ?'); params.push(start, end); }
+  const whereStr = 'WHERE ' + where.join(' AND ');
+
+  const vendors = db.prepare(`
+    SELECT
+      CASE WHEN t.counterparty IS NULL OR t.counterparty = '' THEN '(unknown)' ELSE t.counterparty END as vendor,
+      SUM(${fx}) as total,
+      COUNT(*) as count,
+      AVG(${fx}) as avg_amount,
+      MIN(t.date) as first_date,
+      MAX(t.date) as last_date,
+      MAX(c.name) as category_name,
+      MAX(c.color) as category_color,
+      MAX(c.icon) as category_icon
+    FROM transactions t
+    LEFT JOIN categories c ON t.category_id = c.id
+    ${whereStr}
+    GROUP BY vendor
+    ORDER BY total DESC
+    LIMIT ?
+  `).all(...params, limit);
+
+  const byCategory = db.prepare(`
+    SELECT
+      c.id, c.name, c.color, c.icon,
+      p.name as parent_name,
+      SUM(${fx}) as total,
+      COUNT(*) as count
+    FROM transactions t
+    LEFT JOIN categories c ON t.category_id = c.id
+    LEFT JOIN categories p ON c.parent_id = p.id
+    ${whereStr}
+    GROUP BY c.id
+    ORDER BY total DESC
+  `).all(...params);
+
+  const byAccount = db.prepare(`
+    SELECT
+      a.id, a.name, a.color,
+      SUM(${fx}) as total,
+      COUNT(*) as count
+    FROM transactions t
+    LEFT JOIN accounts a ON t.account_id = a.id
+    ${whereStr}
+    GROUP BY a.id
+    ORDER BY total DESC
+  `).all(...params);
+
+  const totals = db.prepare(`
+    SELECT
+      COALESCE(SUM(${fx}), 0) as total_spent,
+      COUNT(*) as transaction_count,
+      COUNT(DISTINCT CASE WHEN t.counterparty = '' THEN NULL ELSE t.counterparty END) as vendor_count,
+      COALESCE(SUM(CASE WHEN t.category_id IS NULL THEN ${fx} ELSE 0 END), 0) as uncategorized_total,
+      COUNT(CASE WHEN t.category_id IS NULL THEN 1 END) as uncategorized_count
+    FROM transactions t
+    ${whereStr}
+  `).get(...params);
+
+  // How much moved internally in the same period — reported separately so the
+  // number is visible without ever being mistaken for spending.
+  const internal = db.prepare(`
+    SELECT COALESCE(SUM(${fx}), 0) as total, COUNT(*) as count
+    FROM transactions t
+    WHERE t.transaction_type = 'debit' AND t.is_transfer = 1
+    ${start ? 'AND t.date >= ? AND t.date <= ?' : ''}
+  `).get(...(start ? [start, end] : []));
+
+  const withShare = (rows) => rows.map(r => ({
+    ...r,
+    share: totals.total_spent > 0 ? (r.total / totals.total_spent) * 100 : 0,
+  }));
+
+  res.json({
+    period: label,
+    totals,
+    internalTransfers: internal,
+    vendors: withShare(vendors),
+    byCategory: withShare(byCategory),
+    byAccount: withShare(byAccount),
+  });
+});
+
+// Recurring charges (subscriptions, rent, insurance, memberships).
+//
+// A vendor is treated as recurring when it charges across at least `minMonths`
+// distinct months with a roughly stable amount. Stability is measured by relative
+// spread rather than exact equality, since real subscriptions drift with price
+// changes and VAT, while one-off purchases at the same shop vary wildly.
+app.get('/api/reports/recurring', (req, res) => {
+  const months = Math.min(parseInt(req.query.months || 12), 60);
+  const minMonths = Math.max(parseInt(req.query.min_months || 3), 2);
+  const tolerance = 0.25; // max coefficient of variation to still count as stable
+  const fx = fxCaseExpr();
+  const noTransfer = notTransferExpr();
+
+  const rows = db.prepare(`
+    SELECT
+      t.counterparty as vendor,
+      strftime('%Y-%m', t.date) as month,
+      t.date,
+      ${fx} as amount,
+      c.name as category_name, c.color as category_color, c.icon as category_icon
+    FROM transactions t
+    LEFT JOIN categories c ON t.category_id = c.id
+    WHERE t.transaction_type = 'debit'
+      AND t.counterparty IS NOT NULL AND t.counterparty != ''
+      AND (${noTransfer})
+      AND t.date >= date('now', '-${months} months')
+    ORDER BY t.date ASC
+  `).all();
+
+  const groups = new Map();
+  for (const row of rows) {
+    if (!groups.has(row.vendor)) {
+      groups.set(row.vendor, {
+        vendor: row.vendor,
+        category_name: row.category_name,
+        category_color: row.category_color,
+        category_icon: row.category_icon,
+        charges: [],
+        months: new Set(),
+      });
+    }
+    const g = groups.get(row.vendor);
+    g.charges.push({ date: row.date, amount: row.amount });
+    g.months.add(row.month);
+  }
+
+  const latestDate = rows.length ? rows[rows.length - 1].date : null;
+
+  const recurring = [];
+  for (const g of groups.values()) {
+    const monthCount = g.months.size;
+    if (monthCount < minMonths) continue;
+
+    const amounts = g.charges.map(c => c.amount);
+    const mean = amounts.reduce((a, b) => a + b, 0) / amounts.length;
+    if (mean <= 0) continue;
+    const variance = amounts.reduce((sum, a) => sum + (a - mean) ** 2, 0) / amounts.length;
+    const cv = Math.sqrt(variance) / mean;
+    if (cv > tolerance) continue;
+
+    const lastCharge = g.charges[g.charges.length - 1];
+    // Monthly-ish if it hits most months in its own active span
+    const sortedMonths = [...g.months].sort();
+    const spanMonths = monthsBetween(sortedMonths[0], sortedMonths[sortedMonths.length - 1]) + 1;
+    const coverage = monthCount / spanMonths;
+    const daysSinceLast = latestDate ? daysBetweenIso(lastCharge.date, latestDate) : null;
+
+    recurring.push({
+      vendor: g.vendor,
+      category_name: g.category_name,
+      category_color: g.category_color,
+      category_icon: g.category_icon,
+      charge_count: g.charges.length,
+      month_count: monthCount,
+      typical_amount: Math.round(mean * 100) / 100,
+      min_amount: Math.round(Math.min(...amounts) * 100) / 100,
+      max_amount: Math.round(Math.max(...amounts) * 100) / 100,
+      total: Math.round(amounts.reduce((a, b) => a + b, 0) * 100) / 100,
+      last_charge: lastCharge.date,
+      last_amount: Math.round(lastCharge.amount * 100) / 100,
+      variability: Math.round(cv * 1000) / 1000,
+      cadence: coverage >= 0.8 ? 'monthly' : 'irregular',
+      // Two missed cycles is a reasonable signal the subscription lapsed
+      active: daysSinceLast == null ? true : daysSinceLast <= 70,
+    });
+  }
+
+  recurring.sort((a, b) => b.typical_amount - a.typical_amount);
+
+  const activeOnes = recurring.filter(r => r.active);
+  res.json({
+    recurring,
+    summary: {
+      count: recurring.length,
+      active_count: activeOnes.length,
+      monthly_estimate: Math.round(activeOnes.reduce((sum, r) => sum + r.typical_amount, 0) * 100) / 100,
+      annual_estimate: Math.round(activeOnes.reduce((sum, r) => sum + r.typical_amount, 0) * 12 * 100) / 100,
+    },
+  });
+});
+
+function monthsBetween(monthA, monthB) {
+  const [ya, ma] = monthA.split('-').map(Number);
+  const [yb, mb] = monthB.split('-').map(Number);
+  return (yb - ya) * 12 + (mb - ma);
+}
+
+function daysBetweenIso(a, b) {
+  const ta = Date.parse(a + 'T00:00:00Z');
+  const tb = Date.parse(b + 'T00:00:00Z');
+  if (isNaN(ta) || isNaN(tb)) return null;
+  return Math.abs(tb - ta) / 86400000;
+}
+
+// ===================== MONTH-END RECONCILIATION =====================
+
+// Answers "how much money is actually in the bank at the end of this period, and
+// does the statement agree with the transactions I imported?"
+//
+// Amounts here are deliberately RAW, not FX-converted: balance_before/after come
+// from the bank in the account's own currency, so converting the flows while
+// leaving the balances native would break the arithmetic. The response reports
+// which currencies are present so the caller can flag a mixed-currency total.
+app.get('/api/reports/reconciliation', (req, res) => {
+  const { month, year } = req.query;
+  const { start, end, label } = resolvePeriod({ month, year });
+  const accounts = db.prepare('SELECT id, name, color, iban FROM accounts ORDER BY name').all();
+
+  // Latest known statement balance at or before a cutoff. Carries forward, so an
+  // account with no activity this month still reports the cash sitting in it.
+  const balanceAt = db.prepare(`
+    SELECT balance_after FROM transactions
+    WHERE account_id = ? AND balance_after IS NOT NULL ${end ? 'AND date <= ?' : ''}
+    ORDER BY date DESC, id DESC LIMIT 1
+  `);
+  const balanceBefore = db.prepare(`
+    SELECT balance_after FROM transactions
+    WHERE account_id = ? AND balance_after IS NOT NULL AND date < ?
+    ORDER BY date DESC, id DESC LIMIT 1
+  `);
+
+  const flowStmt = db.prepare(`
+    SELECT
+      COALESCE(SUM(CASE WHEN transaction_type = 'credit' THEN amount ELSE 0 END), 0) as money_in,
+      COALESCE(SUM(CASE WHEN transaction_type = 'debit'  THEN amount ELSE 0 END), 0) as money_out,
+      COALESCE(SUM(CASE WHEN transaction_type = 'debit'  AND is_transfer = 0 THEN amount ELSE 0 END), 0) as external_out,
+      COALESCE(SUM(CASE WHEN transaction_type = 'credit' AND is_transfer = 0 THEN amount ELSE 0 END), 0) as external_in,
+      COALESCE(SUM(CASE WHEN transaction_type = 'debit'  AND is_transfer = 1 THEN amount ELSE 0 END), 0) as internal_out,
+      COALESCE(SUM(CASE WHEN transaction_type = 'credit' AND is_transfer = 1 THEN amount ELSE 0 END), 0) as internal_in,
+      COUNT(*) as transactions,
+      COUNT(balance_after) as with_balances
+    FROM transactions
+    WHERE account_id = ? ${start ? 'AND date >= ? AND date <= ?' : ''}
+  `);
+
+  const currencyStmt = db.prepare(`
+    SELECT DISTINCT currency FROM transactions WHERE account_id = ? AND currency IS NOT NULL
+  `);
+
+  const round2 = (n) => Math.round(n * 100) / 100;
+  const results = [];
+
+  for (const acc of accounts) {
+    const flowParams = start ? [acc.id, start, end] : [acc.id];
+    const flow = flowStmt.get(...flowParams);
+
+    const closingRow = end ? balanceAt.get(acc.id, end) : balanceAt.get(acc.id);
+    const openingRow = start ? balanceBefore.get(acc.id, start) : null;
+
+    const closingStatement = closingRow ? round2(closingRow.balance_after) : null;
+    const openingStatement = openingRow ? round2(openingRow.balance_after) : null;
+
+    const netFlow = round2(flow.money_in - flow.money_out);
+    const derivedClosing = openingStatement != null ? round2(openingStatement + netFlow) : null;
+    const difference = (closingStatement != null && derivedClosing != null)
+      ? round2(closingStatement - derivedClosing)
+      : null;
+
+    const currencies = currencyStmt.all(acc.id).map(r => r.currency);
+
+    results.push({
+      id: acc.id,
+      name: acc.name,
+      color: acc.color,
+      iban: acc.iban,
+      currency: currencies.length === 1 ? currencies[0] : (currencies[0] || 'EUR'),
+      currencies,
+      opening_balance: openingStatement,
+      closing_balance: closingStatement,
+      money_in: round2(flow.money_in),
+      money_out: round2(flow.money_out),
+      net_flow: netFlow,
+      external_spend: round2(flow.external_out),
+      external_income: round2(flow.external_in),
+      internal_in: round2(flow.internal_in),
+      internal_out: round2(flow.internal_out),
+      derived_closing: derivedClosing,
+      difference,
+      // Within a cent is a clean reconciliation; anything larger means the imported
+      // transactions do not fully explain the movement the bank recorded.
+      reconciled: difference == null ? null : Math.abs(difference) < 0.01,
+      transactions: flow.transactions,
+      has_statement_balances: flow.with_balances > 0 || closingStatement != null,
+    });
+  }
+
+  const known = results.filter(r => r.closing_balance != null);
+  const allCurrencies = [...new Set(results.flatMap(r => r.currencies))];
+
+  res.json({
+    period: label,
+    period_start: start,
+    period_end: end,
+    accounts: results,
+    totals: {
+      // Total money in the bank: the sum of each account's closing statement balance
+      total_balance: round2(known.reduce((sum, r) => sum + r.closing_balance, 0)),
+      accounts_with_balance: known.length,
+      accounts_missing_balance: results.length - known.length,
+      money_in: round2(results.reduce((sum, r) => sum + r.money_in, 0)),
+      money_out: round2(results.reduce((sum, r) => sum + r.money_out, 0)),
+      external_spend: round2(results.reduce((sum, r) => sum + r.external_spend, 0)),
+      external_income: round2(results.reduce((sum, r) => sum + r.external_income, 0)),
+      internal_moved: round2(results.reduce((sum, r) => sum + r.internal_out, 0)),
+      unreconciled: results.filter(r => r.reconciled === false).length,
+      mixed_currency: allCurrencies.length > 1,
+      currencies: allCurrencies,
+    },
   });
 });
 

@@ -64,6 +64,8 @@ export const api = {
   },
   getBatches: () => req('GET', '/import/batches'),
 
+  redetectTransfers: (matchDays) => req('POST', '/transactions/redetect-transfers', matchDays ? { match_days: matchDays } : {}),
+
   // Rules
   getRules: () => req('GET', '/rules'),
   createRule: (data) => req('POST', '/rules', data),
@@ -139,4 +141,13 @@ export const api = {
     return req('GET', `/reports/account-balances?${qs}`);
   },
   getBalanceHistory: (months = 12) => req('GET', `/reports/balance-history?months=${months}`),
+  getSpendDetail: (params = {}) => {
+    const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v != null && v !== ''));
+    return req('GET', `/reports/spend-detail?${qs}`);
+  },
+  getRecurring: (months = 12) => req('GET', `/reports/recurring?months=${months}`),
+  getReconciliation: (params = {}) => {
+    const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v != null && v !== ''));
+    return req('GET', `/reports/reconciliation?${qs}`);
+  },
 };

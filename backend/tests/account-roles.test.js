@@ -67,11 +67,14 @@ beforeAll(async () => {
 afterAll(() => cleanup({ db, dbPath }));
 
 describe('Account-aware summary', () => {
-  it('only counts spending account debits as total_spent, excluding inter-account transfers', async () => {
+  it('counts external debits from every account as total_spent, excluding inter-account transfers', async () => {
     const res = await request(app).get('/api/reports/summary').set(auth(tok));
     expect(res.status).toBe(200);
-    // 100 + 50 = 150 (only spending account debits, 300 transfer to savings excluded)
-    expect(res.body.totals.total_spent).toBe(150);
+    // 100 (AH) + 50 (NS) on the spending account + 200 (Bank fee) on the other
+    // account = 350. The 300 transfer to savings is excluded.
+    // Spending is external outflow from ANY account, so spending_account_id does
+    // not filter it — that setting now only scopes salary detection.
+    expect(res.body.totals.total_spent).toBe(350);
   });
 
   it('counts only salary credits on spending account as total_income', async () => {
@@ -91,25 +94,34 @@ describe('Account-aware monthly trend', () => {
     expect(res.status).toBe(200);
     expect(res.body.length).toBeGreaterThanOrEqual(1);
     const month = res.body[res.body.length - 1];
-    // 100 + 50 = 150 (300 transfer excluded)
-    expect(month.spent).toBe(150);
+    // 100 + 50 + 200 = 350 external spend (300 transfer excluded)
+    expect(month.spent).toBe(350);
     // Only 3000 salary (rent excluded from income)
     expect(month.income).toBe(3000);
   });
 });
 
-describe('Account-aware top merchants', () => {
-  it('only includes spending account merchants', async () => {
+describe('Top merchants across all accounts', () => {
+  it('includes external merchants from every account', async () => {
     const res = await request(app)
       .get('/api/stats/top-merchants')
       .set(auth(tok));
     expect(res.status).toBe(200);
     const names = res.body.map(m => m.counterparty);
-    // AH and NS are from spending account
     expect(names).toContain('AH');
     expect(names).toContain('NS');
-    // Bank is from other account — should be excluded
-    expect(names).not.toContain('Bank');
+    // 'Bank' charged a fee on another account — that is still real money spent
+    expect(names).toContain('Bank');
+  });
+
+  it('never lists an own-account transfer as a merchant', async () => {
+    const res = await request(app)
+      .get('/api/stats/top-merchants')
+      .set(auth(tok));
+    const names = res.body.map(m => m.counterparty);
+    const savingsIban = (await request(app).get('/api/accounts').set(auth(tok))).body
+      .find(a => a.id === incomeAccId).iban;
+    expect(names).not.toContain(savingsIban);
   });
 });
 
@@ -164,23 +176,34 @@ describe('Uncategorized filter', () => {
 });
 
 describe('Inter-account transfer exclusion', () => {
+  // Scoped to the seeded month. An earlier block adds a €15 row dated 2024-06-01,
+  // which would otherwise leak into these all-time totals.
+  const period = () => {
+    const now = new Date();
+    return `month=${now.getMonth() + 1}&year=${now.getFullYear()}`;
+  };
+
   it('excludes transfers to own accounts from spending', async () => {
-    const res = await request(app).get('/api/reports/summary').set(auth(tok));
-    // The 300 debit to savings IBAN should NOT be counted as spending
-    // Only 100 (AH) + 50 (NS) = 150
-    expect(res.body.totals.total_spent).toBe(150);
+    const res = await request(app).get(`/api/reports/summary?${period()}`).set(auth(tok));
+    // The 300 debit to the savings IBAN is a transfer, not spending.
+    // External spend = 100 (AH) + 50 (NS) + 200 (Bank fee) = 350
+    expect(res.body.totals.total_spent).toBe(350);
   });
 
   it('excludes transfers from own accounts from income', async () => {
-    const res = await request(app).get('/api/reports/summary').set(auth(tok));
+    const res = await request(app).get(`/api/reports/summary?${period()}`).set(auth(tok));
     // Income = salary only (3000). Rent (800), transfers (150), interest (100) all excluded.
     expect(res.body.totals.total_income).toBe(3000);
   });
 
   it('still includes transfers in account balances (raw in/out)', async () => {
-    const res = await request(app).get('/api/reports/account-balances').set(auth(tok));
+    const now = new Date();
+    const res = await request(app)
+      .get(`/api/reports/account-balances?month=${now.getMonth() + 1}&year=${now.getFullYear()}`)
+      .set(auth(tok));
     const spending = res.body.accounts.find(a => a.id === spendingAccId);
-    // Spending account: credits 3000+500 = 3500, debits 100+50+300 = 450
+    // Raw cash movement keeps transfers in: credits 3000+500 = 3500,
+    // debits 100+50+300 = 450. Only the report totals exclude them.
     expect(spending.total_in).toBe(3500);
     expect(spending.total_out).toBe(450);
   });

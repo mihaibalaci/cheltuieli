@@ -41,6 +41,8 @@ db.exec(`
     source TEXT DEFAULT 'manual',
     import_batch TEXT,
     raw_data TEXT,
+    balance_before REAL,
+    balance_after REAL,
     created_at TEXT DEFAULT (datetime('now'))
   );
 
@@ -103,6 +105,15 @@ try { db.exec("ALTER TABLE categories ADD COLUMN parent_id INTEGER REFERENCES ca
 try { db.exec("ALTER TABLE transactions ADD COLUMN details TEXT"); } catch {}
 try { db.exec("ALTER TABLE transactions ADD COLUMN account_id INTEGER REFERENCES accounts(id)"); } catch {}
 try { db.exec("ALTER TABLE transactions ADD COLUMN is_transfer INTEGER DEFAULT 0"); } catch {}
+// Statement balances from the bank export (authoritative "money in the bank").
+// NULL for rows imported before this column existed, and for formats that omit them.
+try { db.exec("ALTER TABLE transactions ADD COLUMN balance_before REAL"); } catch {}
+try { db.exec("ALTER TABLE transactions ADD COLUMN balance_after REAL"); } catch {}
+// Records which transfer pair a leg belongs to, so both sides can be excluded together.
+try { db.exec("ALTER TABLE transactions ADD COLUMN transfer_pair_id INTEGER"); } catch {}
+// Must come after the account_id migration above — indexing a column that does not
+// yet exist crashes on databases created before account_id was introduced.
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_transactions_account_date ON transactions(account_id, date)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_transactions_transfer ON transactions(date, amount, account_id)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_transactions_is_transfer ON transactions(is_transfer)"); } catch {}
 
@@ -126,6 +137,7 @@ insertIfMissing.run('salary_keywords', 'Amazon,Workiva');
 insertIfMissing.run('exclude_transfers', '1');       // 1 = exclude inter-account transfers from spending/income
 insertIfMissing.run('include_rent_income', '0');     // 0 = only count salary as income, 1 = also count rent
 insertIfMissing.run('rent_keywords', 'Huur,Rent');   // keywords to identify rent income
+insertIfMissing.run('transfer_match_days', '3');     // window for pairing the two legs of a transfer
 
 // Seed accounts if empty
 const accountCount = db.prepare('SELECT COUNT(*) as c FROM accounts').get().c;
@@ -139,13 +151,9 @@ if (accountCount === 0) {
   ].forEach(a => insertAccount.run(...a));
 }
 
-// Backfill is_transfer for existing transactions based on IBAN match in description/counterparty.
-// Idempotent — sets is_transfer=1 only for rows that aren't yet flagged.
-const ibans = db.prepare('SELECT iban FROM accounts').all().map(a => a.iban.replace(/\s+/g, ''));
-if (ibans.length) {
-  const conds = ibans.map(i => `instr(counterparty, '${i.replace(/'/g, "''")}') > 0 OR instr(description, '${i.replace(/'/g, "''")}') > 0`).join(' OR ');
-  db.exec(`UPDATE transactions SET is_transfer = 1 WHERE is_transfer = 0 AND (${conds})`);
-}
+// Transfer flagging is handled by backend/transfers.js, which server.js runs at
+// boot, after every import, and on demand. Keeping it in one place means text
+// matching and pair matching can never disagree about what counts as a transfer.
 
 // Seed default categories if empty
 const catCount = db.prepare('SELECT COUNT(*) as c FROM categories').get();

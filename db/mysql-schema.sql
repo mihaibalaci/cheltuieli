@@ -55,6 +55,12 @@ CREATE TABLE IF NOT EXISTS transactions (
   import_batch      VARCHAR(64),
   raw_data          TEXT,
   is_transfer       TINYINT(1)    DEFAULT 0,
+  transfer_pair_id  INT           DEFAULT NULL,
+  -- Running account balance either side of the transaction, straight from the
+  -- bank statement. Authoritative source for "money in the bank"; NULL when the
+  -- export format does not carry it.
+  balance_before    DECIMAL(14,2) DEFAULT NULL,
+  balance_after     DECIMAL(14,2) DEFAULT NULL,
   created_at        DATETIME      DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_tx_category
     FOREIGN KEY (category_id) REFERENCES categories(id)
@@ -69,6 +75,7 @@ CREATE INDEX idx_transactions_category    ON transactions(category_id);
 CREATE INDEX idx_transactions_batch       ON transactions(import_batch);
 CREATE INDEX idx_transactions_transfer    ON transactions(date, amount, account_id);
 CREATE INDEX idx_transactions_is_transfer ON transactions(is_transfer);
+CREATE INDEX idx_transactions_account_date ON transactions(account_id, date);
 
 CREATE TABLE IF NOT EXISTS auto_rules (
   id           INT AUTO_INCREMENT PRIMARY KEY,
@@ -125,7 +132,11 @@ INSERT IGNORE INTO settings (`key`, value) VALUES
   ('fx_RON',                  '0.2007'),
   ('fx_USD',                  '0.9200'),
   ('fx_EUR',                  '1.0000'),
-  ('salary_keywords',         'Amazon,Workiva');
+  ('salary_keywords',         'Amazon,Workiva'),
+  ('exclude_transfers',       '1'),
+  ('include_rent_income',     '0'),
+  ('rent_keywords',           'Huur,Rent'),
+  ('transfer_match_days',     '3');
 
 -- Default accounts (customize IBANs to match your real accounts)
 INSERT IGNORE INTO accounts (name, iban, color) VALUES

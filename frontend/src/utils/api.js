@@ -64,6 +64,15 @@ export const api = {
   },
   getBatches: () => req('GET', '/import/batches'),
 
+  // Investitii (private)
+  getInvestitii: () => req('GET', '/investitii'),
+  importInvestitii: (files, preview) => {
+    const form = new FormData();
+    files.forEach(f => form.append('files', f));
+    return req('POST', `/investitii/import${preview ? '?preview=1' : ''}`, form, true);
+  },
+  deleteInvestitiiReport: (date) => req('DELETE', `/investitii/reports/${date}`),
+
   // Rules
   getRules: () => req('GET', '/rules'),
   createRule: (data) => req('POST', '/rules', data),

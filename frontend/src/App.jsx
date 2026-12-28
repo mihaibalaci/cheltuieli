@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { LayoutDashboard, List, Tag, Upload, Zap, TrendingDown, LogOut, Users as UsersIcon, BarChart2, Settings as SettingsIcon } from 'lucide-react';
+import { LayoutDashboard, List, Tag, Upload, Zap, TrendingDown, LogOut, Users as UsersIcon, BarChart2, Settings as SettingsIcon, LineChart } from 'lucide-react';
 import { api } from './utils/api';
 import Dashboard from './pages/Dashboard';
 import Transactions from './pages/Transactions';
@@ -9,6 +9,7 @@ import Rules from './pages/Rules';
 import UsersPage from './pages/Users';
 import Reporting from './pages/Reporting';
 import Settings from './pages/Settings';
+import Investitii from './pages/Investitii';
 import Login from './pages/Login';
 import ResetPassword from './pages/ResetPassword';
 import { Loader } from './components/UI';
@@ -18,6 +19,7 @@ const NAV = [
   { id: 'transactions', label: 'Transactions', icon: List },
   { id: 'categories', label: 'Categories', icon: Tag },
   { id: 'reporting', label: 'Reporting', icon: BarChart2 },
+  { id: 'investitii', label: 'Investitii', icon: LineChart, adminOnly: true },
   { id: 'import', label: 'Import', icon: Upload },
   { id: 'rules', label: 'Auto-Rules', icon: Zap },
   { id: 'users', label: 'Users', icon: UsersIcon },
@@ -47,7 +49,7 @@ export default function App() {
 
   // Listen for session expiry triggered in api.js
   useEffect(() => {
-    function handleLogout() { setUser(null); setCategories([]); }
+    function handleLogout() { setUser(null); setCategories([]); setPage('dashboard'); }
     window.addEventListener('auth:logout', handleLogout);
     return () => window.removeEventListener('auth:logout', handleLogout);
   }, []);
@@ -73,6 +75,7 @@ export default function App() {
 
   function handleLogout() {
     localStorage.removeItem('token');
+    setPage('dashboard');
     setUser(null);
     setCategories([]);
   }
@@ -122,10 +125,11 @@ export default function App() {
     transactions: <Transactions categories={categories} onRefresh={loadCategories} initialFilters={navFilter} />,
     categories: <Categories categories={categories} onRefresh={loadCategories} />,
     reporting: <Reporting />,
+    investitii: user.is_admin && <Investitii />,
     import: <Import categories={categories} onRefresh={loadCategories} />,
     rules: <Rules categories={categories} />,
     users: <UsersPage currentUser={user} />,
-    settings: <Settings />,
+    settings: <Settings currentUser={user} />,
   };
 
   return (
@@ -157,7 +161,7 @@ export default function App() {
 
         {/* Nav items */}
         <div style={{ padding: '16px 12px', flex: 1 }}>
-          {NAV.map(({ id, label, icon: Icon }) => {
+          {NAV.filter(n => !n.adminOnly || user.is_admin).map(({ id, label, icon: Icon }) => {
             const active = page === id;
             return (
               <button key={id} onClick={() => { setPage(id); setNavFilter(null); }}

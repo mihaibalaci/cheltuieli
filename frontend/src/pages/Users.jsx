@@ -97,7 +97,7 @@ export default function Users({ currentUser }) {
   }
 
   useEffect(() => {
-    loadUsers();
+    if (currentUser.is_admin) loadUsers();
     loadAccounts();
     // Pre-fill email from current user
     api.me().then(u => setEmail(u.email || '')).catch(() => {});
@@ -363,7 +363,7 @@ export default function Users({ currentUser }) {
       </Section>
 
       {/* Data Management */}
-      <Section title="Data Management">
+      {currentUser.is_admin && <Section title="Data Management">
         <div style={{ marginBottom: 24 }}>
           <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)', marginBottom: 6 }}>Backup</div>
           <p style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 12 }}>
@@ -427,10 +427,10 @@ export default function Users({ currentUser }) {
             </div>
           )}
         </div>
-      </Section>
+      </Section>}
 
       {/* All Users */}
-      <Section title="Users">
+      {currentUser.is_admin && <Section title="Users">
         {/* User list */}
         <div style={{ marginBottom: 16 }}>
           {users.map(u => (
@@ -497,7 +497,7 @@ export default function Users({ currentUser }) {
             </div>
           </form>
         )}
-      </Section>
+      </Section>}
     </div>
   );
 }

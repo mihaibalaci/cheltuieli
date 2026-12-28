@@ -15,7 +15,13 @@ const { parseABNAMROFile } = require('./parser');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
-const JWT_SECRET = process.env.JWT_SECRET || 'cheltuieli-change-this-secret';
+// Without a configured secret, use a random one: sessions end on restart, but tokens can't be forged.
+const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
+if (!process.env.JWT_SECRET && process.env.NODE_ENV === 'production') {
+  console.warn('JWT_SECRET is not set — using a temporary one. Everyone is signed out on each restart.');
+}
+// Users who can manage other users, back up/restore the database, and see private sections.
+const ADMIN_USERNAMES = (process.env.ADMIN_USERNAMES || 'admin,mihai').split(',').map(s => s.trim()).filter(Boolean);
 const APP_URL = process.env.APP_URL || 'http://172.16.10.26:3001';
 
 // Global crash protection — log but don't exit the process
@@ -75,12 +81,26 @@ if (userCount === 0) {
 function requireAuth(req, res, next) {
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized' });
+  let claims;
   try {
-    req.user = jwt.verify(header.slice(7), JWT_SECRET);
-    next();
+    claims = jwt.verify(header.slice(7), JWT_SECRET);
   } catch {
-    res.status(401).json({ error: 'Invalid or expired token' });
+    return res.status(401).json({ error: 'Invalid or expired token' });
   }
+  // Read the user from the database, so tokens of deleted users stop working immediately
+  const user = db.prepare('SELECT id, username FROM users WHERE id = ?').get(claims.id);
+  if (!user) return res.status(401).json({ error: 'Invalid or expired token' });
+  req.user = { ...user, is_admin: isAdmin(user.username) };
+  next();
+}
+
+function isAdmin(username) {
+  return ADMIN_USERNAMES.includes(username);
+}
+
+function requireAdmin(req, res, next) {
+  if (!req.user?.is_admin) return res.status(403).json({ error: 'You do not have access to this' });
+  next();
 }
 
 // Protect all /api routes except public auth endpoints
@@ -98,16 +118,16 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(401).json({ error: 'Invalid credentials' });
   }
   const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET, { expiresIn: '7d' });
-  res.json({ token, user: { id: user.id, username: user.username } });
+  res.json({ token, user: { id: user.id, username: user.username, is_admin: isAdmin(user.username) } });
 });
 
 app.get('/api/auth/me', (req, res) => {
   const user = db.prepare('SELECT id, username, created_at FROM users WHERE id = ?').get(req.user.id);
   if (!user) return res.status(404).json({ error: 'User not found' });
-  res.json(user);
+  res.json({ ...user, is_admin: req.user.is_admin });
 });
 
-app.post('/api/auth/users', (req, res) => {
+app.post('/api/auth/users', requireAdmin, (req, res) => {
   const { username, password } = req.body;
   if (!username?.trim() || !password) return res.status(400).json({ error: 'Username and password required' });
   if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
@@ -121,12 +141,12 @@ app.post('/api/auth/users', (req, res) => {
   }
 });
 
-app.get('/api/auth/users', (req, res) => {
+app.get('/api/auth/users', requireAdmin, (req, res) => {
   const users = db.prepare('SELECT id, username, created_at FROM users ORDER BY created_at').all();
   res.json(users);
 });
 
-app.delete('/api/auth/users/:id', (req, res) => {
+app.delete('/api/auth/users/:id', requireAdmin, (req, res) => {
   if (req.user.id === parseInt(req.params.id)) {
     return res.status(400).json({ error: 'Cannot delete your own account' });
   }
@@ -134,10 +154,14 @@ app.delete('/api/auth/users/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-// Update user email or reset their password (any authenticated user)
+// Update a user's email or reset their password. Non-admins can only change their own email here;
+// their password goes through /api/auth/password, which asks for the current one.
 app.put('/api/auth/users/:id', (req, res) => {
   const { email, password } = req.body;
   const id = parseInt(req.params.id);
+  if (!req.user.is_admin && (id !== req.user.id || password !== undefined)) {
+    return res.status(403).json({ error: 'You do not have access to this' });
+  }
   if (password !== undefined) {
     if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
     db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(bcrypt.hashSync(password, 10), id);
@@ -284,7 +308,9 @@ app.post('/api/settings/refresh-rates', async (req, res) => {
 
 // Helper: build SQL CASE expression for FX-converting amount to EUR
 function fxCaseExpr(amountCol = 't.amount') {
-  const rows = db.prepare("SELECT key, value FROM settings WHERE key LIKE 'fx_%'").all();
+  // Keys come from user-editable settings and end up in SQL, so accept only real currency codes and numbers
+  const rows = db.prepare("SELECT key, value FROM settings WHERE key LIKE 'fx_%'").all()
+    .filter(r => /^fx_[A-Z]{3}$/.test(r.key) && Number.isFinite(parseFloat(r.value)));
   if (!rows.length) return amountCol;
   const cases = rows.map(r => {
     const cur = r.key.replace('fx_', '');
@@ -1042,13 +1068,17 @@ app.get('/api/reports/balance-history', (req, res) => {
   });
 });
 
+// ===================== INVESTITII (private) =====================
+
+app.use('/api/investitii', requireAdmin, require('./investitii'));
+
 // ===================== BACKUP & RESTORE =====================
 
 const restoreUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 200 * 1024 * 1024 } });
 
 // --- Full database backup/restore ---
 
-app.get('/api/backup', async (req, res) => {
+app.get('/api/backup', requireAdmin, async (req, res) => {
   const dbPath = process.env.DB_PATH || path.join(__dirname, '../data/cheltuieli.db');
   const backupPath = path.join(os.tmpdir(), `cheltuieli_backup_${Date.now()}.db`);
   try {
@@ -1062,7 +1092,7 @@ app.get('/api/backup', async (req, res) => {
   }
 });
 
-app.post('/api/restore', restoreUpload.single('file'), (req, res) => {
+app.post('/api/restore', requireAdmin, restoreUpload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
   const dbPath = process.env.DB_PATH || path.join(__dirname, '../data/cheltuieli.db');
   const tmpPath = path.join(os.tmpdir(), `cheltuieli_restore_${Date.now()}.db`);

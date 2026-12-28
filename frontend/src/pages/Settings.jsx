@@ -43,7 +43,7 @@ const btnPrimary = {
   display: 'inline-flex', alignItems: 'center', gap: 7,
 };
 
-export default function Settings() {
+export default function Settings({ currentUser }) {
   const [settings, setSettings] = useState(null);
   const [accounts, setAccounts] = useState([]);
   const [saving, setSaving] = useState(false);
@@ -385,7 +385,7 @@ export default function Settings() {
         </p>
       </Section>
 
-      <Section
+      {currentUser?.is_admin && <Section
         title="Full Database"
         subtitle="Download or restore the entire SQLite database file, including all transactions, users, and configuration."
       >
@@ -404,7 +404,7 @@ export default function Settings() {
         <p style={{ fontSize: 11, color: '#ef4444', marginTop: 12 }}>
           ⚠ Restoring a database replaces ALL current data and restarts the server.
         </p>
-      </Section>
+      </Section>}
 
       {showRestoreConfirm && (
         <Modal title="Restore Database" onClose={() => { setShowRestoreConfirm(false); setRestoreFile(null); }}>
